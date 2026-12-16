@@ -8,8 +8,10 @@ import process from "node:process";
 import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { clearBrokerSession, loadBrokerSession, teardownBrokerSession } from "./lib/broker-lifecycle.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
+const DEFAULT_IDLE_MS = 5 * 60 * 1000;
 
 function buildStreamThreadIds(method, params, result) {
   const threadIds = new Set();
@@ -70,6 +72,18 @@ async function main() {
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
   const sockets = new Set();
+  const idleOverride = Number(process.env.CODEX_COMPANION_BROKER_IDLE_MS);
+  const idleMs = Number.isInteger(idleOverride) && idleOverride > 0 && idleOverride <= 2_147_483_647
+    ? idleOverride
+    : DEFAULT_IDLE_MS;
+  let idleTimer;
+  let shuttingDown = false;
+
+  function startIdleTimer() {
+    if (!shuttingDown && sockets.size === 0) {
+      idleTimer = setTimeout(() => shutdown(server), idleMs);
+    }
+  }
 
   function clearSocketOwnership(socket) {
     if (activeRequestSocket === socket) {
@@ -100,11 +114,25 @@ async function main() {
   }
 
   async function shutdown(server) {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    clearTimeout(idleTimer);
+    const serverClosed = new Promise((resolve) => server.close(resolve));
     for (const socket of sockets) {
       socket.end();
     }
     await appClient.close().catch(() => {});
-    await new Promise((resolve) => server.close(resolve));
+    await serverClosed;
+    if (loadBrokerSession(cwd)?.endpoint === endpoint) {
+      clearBrokerSession(cwd);
+    }
+    const sessionDir = pidFile ? path.dirname(pidFile) : null;
+    if (sessionDir && path.basename(sessionDir).startsWith("cxc-")) {
+      teardownBrokerSession({ endpoint, pidFile, logFile: path.join(sessionDir, "broker.log"), sessionDir });
+      return;
+    }
     if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
       fs.unlinkSync(listenTarget.path);
     }
@@ -116,6 +144,7 @@ async function main() {
   appClient.setNotificationHandler(routeNotification);
 
   const server = net.createServer((socket) => {
+    clearTimeout(idleTimer);
     sockets.add(socket);
     socket.setEncoding("utf8");
     let buffer = "";
@@ -160,7 +189,7 @@ async function main() {
         if (message.id !== undefined && message.method === "broker/shutdown") {
           send(socket, { id: message.id, result: {} });
           await shutdown(server);
-          process.exit(0);
+          return;
         }
 
         if (message.id === undefined) {
@@ -228,25 +257,16 @@ async function main() {
     socket.on("close", () => {
       sockets.delete(socket);
       clearSocketOwnership(socket);
+      startIdleTimer();
     });
 
-    socket.on("error", () => {
-      sockets.delete(socket);
-      clearSocketOwnership(socket);
-    });
+    socket.on("error", () => socket.destroy());
   });
 
-  process.on("SIGTERM", async () => {
-    await shutdown(server);
-    process.exit(0);
-  });
+  process.on("SIGTERM", () => shutdown(server));
+  process.on("SIGINT", () => shutdown(server));
 
-  process.on("SIGINT", async () => {
-    await shutdown(server);
-    process.exit(0);
-  });
-
-  server.listen(listenTarget.path);
+  server.listen(listenTarget.path, startIdleTimer);
   await appClient.exitPromise;
   if (!appClient.closed) {
     await shutdown(server);

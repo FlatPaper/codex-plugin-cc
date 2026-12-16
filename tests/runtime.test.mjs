@@ -3,17 +3,19 @@ import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { createBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
+import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "codex");
 const SCRIPT = path.join(PLUGIN_ROOT, "scripts", "codex-companion.mjs");
+const BROKER = path.join(PLUGIN_ROOT, "scripts", "app-server-broker.mjs");
 const STOP_HOOK = path.join(PLUGIN_ROOT, "scripts", "stop-review-gate-hook.mjs");
 const SESSION_HOOK = path.join(PLUGIN_ROOT, "scripts", "session-lifecycle-hook.mjs");
 
@@ -27,6 +29,19 @@ async function waitFor(predicate, { timeoutMs = 5000, intervalMs = 50 } = {}) {
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
   throw new Error("Timed out waiting for condition.");
+}
+
+function stopTestBroker(repo) {
+  const session = loadBrokerSession(repo);
+  if (session && fs.existsSync(session.pidFile)) {
+    try {
+      process.kill(session.pid, "SIGTERM");
+    } catch (error) {
+      if (error.code !== "ESRCH") {
+        throw error;
+      }
+    }
+  }
 }
 
 test("setup reports ready when fake codex is installed and authenticated", () => {
@@ -906,10 +921,11 @@ for (const [loss, behavior] of [
     run("git", ["add", "README.md"], { cwd: repo });
     run("git", ["commit", "-m", "init"], { cwd: repo });
 
-    const env = buildEnv(binDir);
+    const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "connection-loss" };
     if (behavior === "crash-during-turn") {
       env.CODEX_COMPANION_APP_SERVER_ENDPOINT = createBrokerEndpoint(binDir);
     }
+    t.after(() => stopTestBroker(repo));
     t.after(() => run("node", [SESSION_HOOK, "SessionEnd"], {
       cwd: repo,
       env,
@@ -1801,7 +1817,7 @@ test("cancel with a job id can still target an active job from another Claude se
   assert.equal(state.jobs[0].status, "cancelled");
 });
 
-test("cancel sends turn interrupt to the shared app-server before killing a brokered task", async () => {
+test("cancel sends turn interrupt to the shared app-server before killing a brokered task", async (t) => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const fakeStatePath = path.join(binDir, "fake-codex-state.json");
@@ -1811,7 +1827,8 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
   run("git", ["add", "README.md"], { cwd: repo });
   run("git", ["commit", "-m", "init"], { cwd: repo });
 
-  const env = buildEnv(binDir);
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_SESSION_ID: "cancel-task" };
+  t.after(() => stopTestBroker(repo));
   const launched = run("node", [SCRIPT, "task", "--background", "--json", "investigate the flaky worker timeout"], {
     cwd: repo,
     env
@@ -1863,6 +1880,149 @@ test("cancel sends turn interrupt to the shared app-server before killing a brok
     })
   });
   assert.equal(cleanup.status, 0, cleanup.stderr);
+  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  assert.equal(state.jobs.some((job) => job.id === jobId), false);
+});
+
+test("session end leaves another session's turn running until it answers", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "interruptible-slow-task");
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_BROKER_IDLE_MS: "750" };
+  t.after(() => stopTestBroker(repo));
+  const task = spawn(process.execPath, [SCRIPT, "task", "investigate the worker"], {
+    cwd: repo,
+    env: { ...env, CODEX_COMPANION_SESSION_ID: "session-a" },
+    timeout: 10000
+  });
+  const closed = once(task, "close");
+  t.after(() => { task.kill(); });
+  let stdout = "";
+  let stderr = "";
+  task.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+  task.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+
+  await waitFor(() => stderr.includes("Turn started (turn_1)."));
+  assert.ok(loadBrokerSession(repo), "Expected session A to use a shared broker");
+
+  const hook = spawn(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    env: { ...env, CODEX_COMPANION_SESSION_ID: "session-b" },
+    stdio: ["pipe", "ignore", "inherit"],
+    timeout: 3000
+  });
+  hook.stdin.end(JSON.stringify({ hook_event_name: "SessionEnd", session_id: "session-b", cwd: repo }));
+  const [hookCode] = await once(hook, "close");
+  assert.equal(hookCode, 0);
+  assert.equal(stdout, "", "Expected the turn to answer after SessionEnd");
+
+  const [code, signal] = await closed;
+  assert.equal(signal, null, stderr);
+  assert.equal(code, 0, stderr);
+  assert.equal(stdout, "Handled the requested task.\nTask prompt accepted.\n");
+});
+
+test("a broker that never receives a connection exits idle and removes its session directory", async (t) => {
+  const sessionDir = makeTempDir("cxc-");
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  const endpoint = createBrokerEndpoint(sessionDir);
+  const target = parseBrokerEndpoint(endpoint);
+  const pidFile = path.join(sessionDir, "broker.pid");
+  fs.writeFileSync(path.join(sessionDir, "broker.log"), "");
+  const broker = spawn(process.execPath, [BROKER, "serve", "--endpoint", endpoint, "--pid-file", pidFile], {
+    cwd: sessionDir,
+    env: { ...buildEnv(binDir), CODEX_COMPANION_BROKER_IDLE_MS: "750" },
+    stdio: "ignore"
+  });
+  t.after(() => { broker.kill(); });
+  let exit;
+  broker.once("close", (code, signal) => { exit = [code, signal]; });
+
+  await waitFor(() => fs.existsSync(pidFile) && (target.kind === "pipe" || fs.existsSync(target.path)), {
+    timeoutMs: 2000
+  });
+  const [code, signal] = await waitFor(() => exit, { timeoutMs: 3000 }).catch(() => {
+    assert.fail("Broker with no client connections did not exit on its own");
+  });
+  assert.equal(signal, null);
+  assert.equal(code, 0);
+  assert.equal(fs.existsSync(pidFile), false);
+  if (target.kind === "unix") {
+    assert.equal(fs.existsSync(target.path), false);
+  }
+  assert.equal(fs.existsSync(sessionDir), false, "Idle broker left its session directory behind");
+});
+
+test("setup and status work after idle exit and the next task starts a broker", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_BROKER_IDLE_MS: "750" };
+  const args = [SCRIPT, "task", "investigate the worker"];
+  t.after(() => stopTestBroker(repo));
+  const first = run("node", args, { cwd: repo, env });
+  assert.equal(first.status, 0, first.stderr);
+  const previous = loadBrokerSession(repo);
+  assert.ok(previous, "Expected the first task to start a broker");
+  await waitFor(() => !fs.existsSync(previous.pidFile), { timeoutMs: 3000 }).catch(() => {
+    assert.fail("First broker still has its PID file after the idle timeout");
+  });
+  const setup = run("node", [SCRIPT, "setup", "--json"], { cwd: repo, env });
+  const status = run("node", [SCRIPT, "status"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(status.status, 0, status.stderr);
+  const payload = JSON.parse(setup.stdout);
+  assert.deepEqual({
+    ready: payload.ready,
+    sharedSession: status.stdout.includes("Session runtime: shared session")
+  }, { ready: true, sharedSession: false }, payload.auth.detail);
+
+  const next = run("node", args, { cwd: repo, env });
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(next.stdout, "Handled the requested task.\nTask prompt accepted.\n");
+  const replacement = loadBrokerSession(repo);
+  assert.ok(replacement, "Expected the next task to start a replacement broker");
+  assert.notEqual(replacement.endpoint, previous.endpoint);
+  const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
+  assert.equal(fakeState.appServerStarts, 3);
+});
+
+test("idle exit preserves a newer broker record and removes the old broker directory", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_BROKER_IDLE_MS: "750" };
+  t.after(() => stopTestBroker(repo));
+  const task = run("node", [SCRIPT, "task", "investigate the worker"], { cwd: repo, env });
+  assert.equal(task.status, 0, task.stderr);
+  const previous = loadBrokerSession(repo);
+  assert.ok(previous, "Expected the task to start a broker");
+
+  const newerDir = path.join(path.dirname(previous.sessionDir), "cxc-newer");
+  const newer = { endpoint: createBrokerEndpoint(newerDir), pidFile: path.join(newerDir, "broker.pid") };
+  saveBrokerSession(repo, newer);
+  await waitFor(() => !fs.existsSync(previous.pidFile), { timeoutMs: 3000 });
+
+  assert.deepEqual(loadBrokerSession(repo), newer);
+  await waitFor(() => !fs.existsSync(previous.sessionDir), { timeoutMs: 1000 }).catch(() => {
+    assert.fail("Idle broker left its old session directory behind");
+  });
 });
 
 test("session end fully cleans up jobs for the ending session", async (t) => {
@@ -2180,7 +2340,7 @@ test("stop hook runs the actual task when auth status looks stale", () => {
   assert.match(payload.reason, /Missing empty-state guard/i);
 });
 
-test("commands lazily start and reuse one shared app-server after first use", async () => {
+test("commands lazily start and reuse one shared app-server after first use", (t) => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const fakeStatePath = path.join(binDir, "fake-codex-state.json");
@@ -2193,6 +2353,7 @@ test("commands lazily start and reuse one shared app-server after first use", as
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
   const env = buildEnv(binDir);
+  t.after(() => stopTestBroker(repo));
 
   const review = run("node", [SCRIPT, "review"], {
     cwd: repo,
@@ -2204,6 +2365,17 @@ test("commands lazily start and reuse one shared app-server after first use", as
   if (!brokerSession) {
     return;
   }
+
+  const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({
+      hook_event_name: "SessionEnd",
+      cwd: repo
+    })
+  });
+  assert.equal(ended.status, 0, ended.stderr);
+  assert.deepEqual(loadBrokerSession(repo), brokerSession);
 
   const adversarial = run("node", [SCRIPT, "adversarial-review"], {
     cwd: repo,
@@ -2213,19 +2385,9 @@ test("commands lazily start and reuse one shared app-server after first use", as
 
   const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
   assert.equal(fakeState.appServerStarts, 1);
-
-  const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
-    cwd: repo,
-    env,
-    input: JSON.stringify({
-      hook_event_name: "SessionEnd",
-      cwd: repo
-    })
-  });
-  assert.equal(cleanup.status, 0, cleanup.stderr);
 });
 
-test("setup reuses an existing shared app-server without starting another one", () => {
+test("setup reuses an existing shared app-server without starting another one", (t) => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   const fakeStatePath = path.join(binDir, "fake-codex-state.json");
@@ -2238,6 +2400,7 @@ test("setup reuses an existing shared app-server without starting another one", 
   fs.writeFileSync(path.join(repo, "README.md"), "hello again\n");
 
   const env = buildEnv(binDir);
+  t.after(() => stopTestBroker(repo));
 
   const review = run("node", [SCRIPT, "review"], {
     cwd: repo,
@@ -2250,6 +2413,17 @@ test("setup reuses an existing shared app-server without starting another one", 
     return;
   }
 
+  const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
+    cwd: repo,
+    env,
+    input: JSON.stringify({
+      hook_event_name: "SessionEnd",
+      cwd: repo
+    })
+  });
+  assert.equal(ended.status, 0, ended.stderr);
+  assert.deepEqual(loadBrokerSession(repo), brokerSession);
+
   const setup = run("node", [SCRIPT, "setup", "--json"], {
     cwd: repo,
     env
@@ -2258,16 +2432,6 @@ test("setup reuses an existing shared app-server without starting another one", 
 
   const fakeState = JSON.parse(fs.readFileSync(fakeStatePath, "utf8"));
   assert.equal(fakeState.appServerStarts, 1);
-
-  const cleanup = run("node", [SESSION_HOOK, "SessionEnd"], {
-    cwd: repo,
-    env,
-    input: JSON.stringify({
-      hook_event_name: "SessionEnd",
-      cwd: repo
-    })
-  });
-  assert.equal(cleanup.status, 0, cleanup.stderr);
 });
 
 test("status reports shared session runtime when a lazy broker is active", () => {
