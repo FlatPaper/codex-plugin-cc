@@ -88,6 +88,10 @@ class AppServerClientBase {
       throw new Error("codex app-server client is closed.");
     }
 
+    if (this.exitError) {
+      throw this.exitError;
+    }
+
     const id = this.nextId;
     this.nextId += 1;
 
@@ -98,7 +102,7 @@ class AppServerClientBase {
   }
 
   notify(method, params = {}) {
-    if (this.closed) {
+    if (this.closed || this.exitError) {
       return;
     }
     this.sendMessage({ method, params });
@@ -116,7 +120,7 @@ class AppServerClientBase {
   }
 
   handleLine(line) {
-    if (!line.trim()) {
+    if (this.exitError || !line.trim()) {
       return;
     }
 
@@ -161,15 +165,14 @@ class AppServerClientBase {
   }
 
   handleExit(error) {
-    if (this.exitResolved) {
+    if (this.exitError) {
       return;
     }
 
-    this.exitResolved = true;
-    this.exitError = error ?? null;
+    this.exitError = error ?? new Error("codex app-server connection closed.");
 
     for (const pending of this.pending.values()) {
-      pending.reject(this.exitError ?? new Error("codex app-server connection closed."));
+      pending.reject(this.exitError);
     }
     this.pending.clear();
     this.resolveExit(undefined);
@@ -292,13 +295,13 @@ class BrokerCodexAppServerClient extends AppServerClientBase {
         this.handleChunk(chunk);
       });
       this.socket.on("error", (error) => {
-        if (!this.exitResolved) {
+        if (!this.exitError) {
           reject(error);
         }
         this.handleExit(error);
       });
       this.socket.on("close", () => {
-        this.handleExit(this.exitError);
+        this.handleExit(null);
       });
     });
 

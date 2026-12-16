@@ -208,6 +208,9 @@ async function main() {
             activeRequestSocket = null;
           }
         } catch (error) {
+          if (isStreaming && error === appClient.exitError) {
+            return;
+          }
           send(socket, {
             id: message.id,
             error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
@@ -244,6 +247,10 @@ async function main() {
   });
 
   server.listen(listenTarget.path);
+  await appClient.exitPromise;
+  if (!appClient.closed) {
+    await shutdown(server);
+  }
 }
 
 main().catch((error) => {
