@@ -603,7 +603,13 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
       completeTurn(state, response.turn);
     }
 
+    void client.exitPromise.then(() => state.rejectCompletion(client.exitError));
     return await state.completion;
+  } catch (error) {
+    if (client.exitError && error === client.exitError) {
+      throw new Error(`Codex app-server connection was lost during the turn. ${error.message}`, { cause: error });
+    }
+    throw error;
   } finally {
     clearCompletionTimer(state);
     client.setNotificationHandler(previousHandler ?? null);

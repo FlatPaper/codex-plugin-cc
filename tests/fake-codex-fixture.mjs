@@ -454,6 +454,20 @@ rl.on("line", (line) => {
 	        saveState(state);
 	        send({ id: message.id, result: { turn: buildTurn(turnId) } });
 
+        if (["stall-turn", "exit-during-turn", "crash-during-turn", "invalid-turn-json"].includes(BEHAVIOR)) {
+          send({ method: "turn/started", params: { threadId: thread.id, turn: buildTurn(turnId) } });
+          if (BEHAVIOR === "exit-during-turn") {
+            process.stdout.write("", () => process.exit(0));
+          } else if (BEHAVIOR === "crash-during-turn") {
+            process.stdout.write("", () => {
+              process.stderr.write("fake app-server crashed\\n", () => process.exit(23));
+            });
+          } else if (BEHAVIOR === "invalid-turn-json") {
+            process.stdout.write("invalid JSON\\n");
+          }
+          break;
+        }
+
         const payload = message.params.outputSchema && message.params.outputSchema.properties && message.params.outputSchema.properties.verdict
           ? structuredReviewPayload(prompt)
           : taskPayload(prompt, thread.name && thread.name.startsWith("Codex Companion Task") && prompt.includes("Continue from the current thread state"));
