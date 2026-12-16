@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { createBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
@@ -893,6 +894,7 @@ test("task can finish after subagent work even if the parent turn/completed even
 for (const [loss, behavior] of [
   ["the broker is killed", "stall-turn"],
   ["the app-server exits cleanly", "exit-during-turn"],
+  ["the direct app-server crashes", "crash-during-turn"],
   ["the app-server sends invalid JSON", "invalid-turn-json"]
 ]) {
   test(`task fails when ${loss} during a turn`, async (t) => {
@@ -905,6 +907,9 @@ for (const [loss, behavior] of [
     run("git", ["commit", "-m", "init"], { cwd: repo });
 
     const env = buildEnv(binDir);
+    if (behavior === "crash-during-turn") {
+      env.CODEX_COMPANION_APP_SERVER_ENDPOINT = createBrokerEndpoint(binDir);
+    }
     t.after(() => run("node", [SESSION_HOOK, "SessionEnd"], {
       cwd: repo,
       env,
@@ -941,6 +946,11 @@ for (const [loss, behavior] of [
     assert.equal(state.jobs.length, 1);
     assert.equal(state.jobs[0].status, "failed");
     assert.match(state.jobs[0].errorMessage, /app-server connection was lost during the turn/i);
+    if (behavior === "crash-during-turn") {
+      const detail = /codex app-server exited unexpectedly \(exit 23\)\.\nfake app-server crashed/;
+      assert.match(stderr, detail);
+      assert.match(state.jobs[0].errorMessage, detail);
+    }
   });
 }
 
