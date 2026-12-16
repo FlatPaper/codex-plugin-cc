@@ -1927,13 +1927,14 @@ test("session end leaves another session's turn running until it answers", async
   assert.equal(stdout, "Handled the requested task.\nTask prompt accepted.\n");
 });
 
-test("a broker that never receives a connection exits idle and removes its files", async (t) => {
+test("a broker that never receives a connection exits idle and removes its session directory", async (t) => {
   const sessionDir = makeTempDir("cxc-");
   const binDir = makeTempDir();
   installFakeCodex(binDir);
   const endpoint = createBrokerEndpoint(sessionDir);
   const target = parseBrokerEndpoint(endpoint);
   const pidFile = path.join(sessionDir, "broker.pid");
+  fs.writeFileSync(path.join(sessionDir, "broker.log"), "");
   const broker = spawn(process.execPath, [BROKER, "serve", "--endpoint", endpoint, "--pid-file", pidFile], {
     cwd: sessionDir,
     env: { ...buildEnv(binDir), CODEX_COMPANION_BROKER_IDLE_MS: "750" },
@@ -1955,9 +1956,10 @@ test("a broker that never receives a connection exits idle and removes its files
   if (target.kind === "unix") {
     assert.equal(fs.existsSync(target.path), false);
   }
+  assert.equal(fs.existsSync(sessionDir), false, "Idle broker left its session directory behind");
 });
 
-test("task replaces an idle broker and returns its answer", async (t) => {
+test("setup and status work after idle exit and the next task starts a broker", async (t) => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
   installFakeCodex(binDir);
@@ -1976,7 +1978,15 @@ test("task replaces an idle broker and returns its answer", async (t) => {
   await waitFor(() => !fs.existsSync(previous.pidFile), { timeoutMs: 3000 }).catch(() => {
     assert.fail("First broker still has its PID file after the idle timeout");
   });
-  assert.deepEqual(loadBrokerSession(repo), previous);
+  const setup = run("node", [SCRIPT, "setup", "--json"], { cwd: repo, env });
+  const status = run("node", [SCRIPT, "status"], { cwd: repo, env });
+  assert.equal(setup.status, 0, setup.stderr);
+  assert.equal(status.status, 0, status.stderr);
+  const payload = JSON.parse(setup.stdout);
+  assert.deepEqual({
+    ready: payload.ready,
+    sharedSession: status.stdout.includes("Session runtime: shared session")
+  }, { ready: true, sharedSession: false }, payload.auth.detail);
 
   const next = run("node", args, { cwd: repo, env });
   assert.equal(next.status, 0, next.stderr);
@@ -1985,7 +1995,34 @@ test("task replaces an idle broker and returns its answer", async (t) => {
   assert.ok(replacement, "Expected the next task to start a replacement broker");
   assert.notEqual(replacement.endpoint, previous.endpoint);
   const fakeState = JSON.parse(fs.readFileSync(path.join(binDir, "fake-codex-state.json"), "utf8"));
-  assert.equal(fakeState.appServerStarts, 2);
+  assert.equal(fakeState.appServerStarts, 3);
+});
+
+test("idle exit preserves a newer broker record and removes the old broker directory", async (t) => {
+  const repo = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir);
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+  run("git", ["add", "README.md"], { cwd: repo });
+  run("git", ["commit", "-m", "init"], { cwd: repo });
+
+  const env = { ...buildEnv(binDir), CODEX_COMPANION_BROKER_IDLE_MS: "750" };
+  t.after(() => stopTestBroker(repo));
+  const task = run("node", [SCRIPT, "task", "investigate the worker"], { cwd: repo, env });
+  assert.equal(task.status, 0, task.stderr);
+  const previous = loadBrokerSession(repo);
+  assert.ok(previous, "Expected the task to start a broker");
+
+  const newerDir = path.join(path.dirname(previous.sessionDir), "cxc-newer");
+  const newer = { endpoint: createBrokerEndpoint(newerDir), pidFile: path.join(newerDir, "broker.pid") };
+  saveBrokerSession(repo, newer);
+  await waitFor(() => !fs.existsSync(previous.pidFile), { timeoutMs: 3000 });
+
+  assert.deepEqual(loadBrokerSession(repo), newer);
+  await waitFor(() => !fs.existsSync(previous.sessionDir), { timeoutMs: 1000 }).catch(() => {
+    assert.fail("Idle broker left its old session directory behind");
+  });
 });
 
 test("session end fully cleans up jobs for the ending session", async (t) => {
