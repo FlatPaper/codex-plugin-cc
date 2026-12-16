@@ -8,6 +8,7 @@ import process from "node:process";
 import { parseArgs } from "./lib/args.mjs";
 import { BROKER_BUSY_RPC_CODE, CodexAppServerClient } from "./lib/app-server.mjs";
 import { parseBrokerEndpoint } from "./lib/broker-endpoint.mjs";
+import { clearBrokerSession, loadBrokerSession, teardownBrokerSession } from "./lib/broker-lifecycle.mjs";
 
 const STREAMING_METHODS = new Set(["turn/start", "review/start", "thread/compact/start"]);
 const DEFAULT_IDLE_MS = 5 * 60 * 1000;
@@ -124,6 +125,14 @@ async function main() {
     }
     await appClient.close().catch(() => {});
     await serverClosed;
+    if (loadBrokerSession(cwd)?.endpoint === endpoint) {
+      clearBrokerSession(cwd);
+    }
+    const sessionDir = pidFile ? path.dirname(pidFile) : null;
+    if (sessionDir && path.basename(sessionDir).startsWith("cxc-")) {
+      teardownBrokerSession({ endpoint, pidFile, logFile: path.join(sessionDir, "broker.log"), sessionDir });
+      return;
+    }
     if (listenTarget.kind === "unix" && fs.existsSync(listenTarget.path)) {
       fs.unlinkSync(listenTarget.path);
     }
