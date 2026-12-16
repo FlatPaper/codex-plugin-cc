@@ -890,6 +890,60 @@ test("task can finish after subagent work even if the parent turn/completed even
   assert.equal(result.stdout, "Handled the requested task.\nTask prompt accepted.\n");
 });
 
+for (const [loss, behavior] of [
+  ["the broker is killed", "stall-turn"],
+  ["the app-server exits cleanly", "exit-during-turn"],
+  ["the app-server sends invalid JSON", "invalid-turn-json"]
+]) {
+  test(`task fails when ${loss} during a turn`, async (t) => {
+    const repo = makeTempDir();
+    const binDir = makeTempDir();
+    installFakeCodex(binDir, behavior);
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, "README.md"), "hello\n");
+    run("git", ["add", "README.md"], { cwd: repo });
+    run("git", ["commit", "-m", "init"], { cwd: repo });
+
+    const env = buildEnv(binDir);
+    t.after(() => run("node", [SESSION_HOOK, "SessionEnd"], {
+      cwd: repo,
+      env,
+      input: JSON.stringify({ hook_event_name: "SessionEnd", cwd: repo })
+    }));
+
+    const child = spawn(process.execPath, [SCRIPT, "task", "investigate the worker"], {
+      cwd: repo,
+      env,
+      timeout: 10000
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+    const result = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+
+    if (behavior === "stall-turn") {
+      await waitFor(() => stderr.includes("Turn started (turn_1)."));
+      const session = loadBrokerSession(repo);
+      assert.ok(session, "Expected the task to use a shared broker");
+      process.kill(session.pid, "SIGKILL");
+    }
+
+    const { code, signal } = await result;
+    assert.equal(signal, null, `Task did not exit on its own. stderr:\n${stderr}`);
+    assert.equal(code, 1, stderr);
+    assert.equal(stdout, "");
+    assert.match(stderr, /app-server connection was lost during the turn/i);
+    const state = JSON.parse(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8"));
+    assert.equal(state.jobs.length, 1);
+    assert.equal(state.jobs[0].status, "failed");
+    assert.match(state.jobs[0].errorMessage, /app-server connection was lost during the turn/i);
+  });
+}
+
 test("task using the shared broker still completes when Codex spawns subagents", () => {
   const repo = makeTempDir();
   const binDir = makeTempDir();
