@@ -607,7 +607,7 @@ async function captureTurn(client, threadId, startRequest, options = {}) {
     return await state.completion;
   } catch (error) {
     if (client.exitError && error === client.exitError) {
-      throw new Error("Codex app-server connection was lost during the turn.", { cause: error });
+      throw new Error(`Codex app-server connection was lost during the turn. ${error.message}`, { cause: error });
     }
     throw error;
   } finally {
